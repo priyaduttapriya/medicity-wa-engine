@@ -13,7 +13,7 @@ const TOKEN  = process.env.ENGINE_TOKEN  || 'change-me';          // shared secr
 const SB_URL = process.env.SUPABASE_URL  || '';                  // https://xxxx.supabase.co
 const SB_KEY = process.env.SUPABASE_KEY  || '';                  // publishable key
 
-let sock = null, curQR = null, connected = false, lastErr = '';
+let sock = null, curQR = null, connected = false, lastErr = '', starting = false;
 
 async function sbInsert(row){
   if(!SB_URL || !SB_KEY) return;
@@ -27,9 +27,14 @@ async function sbInsert(row){
 }
 
 async function start(){
-  const { state, saveCreds } = await useMultiFileAuthState('auth');   // session persisted in ./auth
-  const { version } = await fetchLatestBaileysVersion();
-  sock = makeWASocket({ version, auth: state, logger: pino({ level:'silent' }), printQRInTerminal: false, browser: ['Medicity CRM','Chrome','1.0'] });
+  if (starting) return;          // only one socket at a time (prevents reconnect storms)
+  starting = true;
+  let state, saveCreds, version;
+  try {
+    ({ state, saveCreds } = await useMultiFileAuthState('auth'));   // session persisted in ./auth
+    ({ version } = await fetchLatestBaileysVersion());
+  } catch(e){ starting=false; lastErr='init '+e.message; console.error('init error', e.message); setTimeout(start, 5000); return; }
+  sock = makeWASocket({ version, auth: state, logger: pino({ level:'silent' }), browser: ['Medicity CRM','Chrome','1.0'] });
 
   sock.ev.on('creds.update', saveCreds);
 
@@ -38,11 +43,11 @@ async function start(){
     if (qr) { curQR = await qrcode.toDataURL(qr); console.log('QR ready — scan it in the CRM WhatsApp tab'); }
     if (connection === 'open') { connected = true; curQR = null; lastErr=''; console.log('✅ WhatsApp connected'); }
     if (connection === 'close') {
-      connected = false;
+      connected = false; starting = false;
       const code = lastDisconnect?.error?.output?.statusCode;
       lastErr = 'closed ('+code+')';
-      if (code !== DisconnectReason.loggedOut) { console.log('reconnecting…'); start(); }
-      else { console.log('Logged out — delete the auth/ folder and restart to re-link.'); }
+      if (code === DisconnectReason.loggedOut) { curQR=null; console.log('Logged out — clearing session to allow re-link.'); try{ const fs=await import('fs'); fs.rmSync('auth',{recursive:true,force:true}); }catch(e){} setTimeout(start, 3000); }
+      else { console.log('connection closed ('+code+') — reconnecting in 5s'); setTimeout(start, 5000); }
     }
   });
 
